@@ -131,8 +131,13 @@ your passphrase and key, or any two recovery shares. **Image** hides an encrypte
 in a picture — either as a standalone code or inside a photo you supply.
 **Speed** measures key derivation and cipher throughput on your own machine.
 
-The original filename travels inside the encrypted payload, so it is not
-visible on the sealed file either.
+The original filename travels inside the encrypted payload, and sealed files
+are named only by when they were made (`glint-20261219-143002.glintbox`), so
+the name is not visible on the sealed file. In Chrome and Edge, which save
+straight to disk, unlocking is two clicks: **Unlock** does the key work and
+reads the hidden name, then **Save** offers it. One click cannot do both,
+because the browser's permission to open a save dialog lapses within seconds
+and key derivation takes longer.
 
 ## Try it before you trust it
 
@@ -172,8 +177,12 @@ WebCrypto's hardware AES verifies the tag *before* any hand-written
 JavaScript touches the bytes. The JS layer never processes unauthenticated
 input.
 
-**The header is authenticated.** Cost parameters, flags, nonce prefix and
-length are fed as AAD to both the key wrapping and every chunk. Without this,
+**The header is authenticated.** Every byte of it: cost parameters, chunk
+size, flags, nonce prefix and length are fed as AAD to both the key wrapping
+and every chunk, and a file whose header does not match a known profile is
+refused before any key work. (Until an outside review caught it, the
+chunk-size byte was the exception: altering it failed later than it should,
+and one value overflowed the streaming reader.) Without this,
 an attacker rewrites `N=2²⁰` to `N=2` and your own tool opens the file with a
 trivially crackable key.
 
@@ -183,13 +192,14 @@ trivially crackable key.
 | --- | --- |
 | `container.js` | The `.glintbox` format: key slots, streaming cascade |
 | `crypto.js` | scrypt and ChaCha20-Poly1305 (what WebCrypto lacks) |
+| `scrypt-worker.js` | Runs scrypt off the main thread, so the page stays responsive |
 | `shamir.js` | Secret sharing over GF(256), plus share encoding |
 | `passphrase.js` | Passphrase generation and strength estimation |
 | `webauthn.js` | Hardware key material via the PRF extension |
 | `glint.js` | Image transport: data in DCT blocks, Reed-Solomon protected |
-| `selftest.html` | End-to-end dry run against a real key |
-| `conceal.html` | Hide encrypted data inside a photograph |
-| `index.html`, `app.js`, `app.css` | The interface |
+| `selftest.html`, `selftest.js`, `selftest.css` | End-to-end dry run against a real key |
+| `conceal.html`, `conceal.js`, `conceal.css` | Hide encrypted data inside a photograph |
+| `index.html`, `app.js`, `app.css`, `sw-register.js` | The interface |
 | `qrcode.js` | QR encoder, for printing recovery shares |
 | `GLINT.command` | Double-click launcher for macOS |
 | `mac/`, `build-mac-app.sh` | Standalone macOS app; `mac/SecurityKey.swift` talks to keys via libfido2 |
@@ -229,9 +239,9 @@ Image mode is exercised in the browser too: a code is made, round-tripped
 through canvas JPEG encoding at quality 90/70/50/30, and decoded back — plus
 the same for a payload hidden in a carrier photo at quality 80.
 
-Current status: **2188 checks passing** — 10 official RFC vectors, 2111
-Shamir checks, 21 container tests, 9 image tests, 9 share tests, 13
-passphrase tests, 15 streaming tests. The PRF path is verified
+Current status: **2221 checks passing** — 10 official RFC vectors, 2111
+Shamir checks, 33 container tests, 11 image tests, 9 share tests, 28
+passphrase tests, 18 streaming tests, 1 offline-cache check. The PRF path is verified
 against a Chrome virtual authenticator with `hasPrf` and confirmed on real
 hardware (YubiKey 5), covering enrolment, determinism, salt separation,
 seal, open, and both refusal cases.
@@ -412,7 +422,9 @@ Stated plainly, because the layers above can create false confidence:
 
 - **The browser is the weakest link.** Every guarantee assumes the code
   running is the code in this repo. XSS, a malicious extension, or a tampered
-  page defeats all of it. For genuinely irreplaceable material, use this
+  page defeats all of it. Each page carries a strict Content-Security-Policy —
+  only GLINT's own files may run, and the page may not send anything
+  anywhere — which narrows this, but an extension is not bound by it. For genuinely irreplaceable material, use this
   alongside something with a smaller trusted base (age, VeraCrypt), not
   instead of it.
 - **JavaScript cannot promise constant time.** The scrypt and ChaCha here are
@@ -422,9 +434,18 @@ Stated plainly, because the layers above can create false confidence:
 - **Losing enough factors is final.** Passphrase plus key, or two shares.
   Below that the data is gone, and nobody can recover it. That is the intended
   behaviour.
-- **Not independently audited.** Standard primitives, verified against their
-  published vectors, assembled carefully — but one author and no external
-  review.
+- **Any local web server can ask your security key.** A key ties a credential
+  to the host name `localhost`, not to a port, so a page served on any
+  localhost port — a dev server, a hostile local tool — can ask your key for
+  a file's secret: the credential ID and salt are in the file's header. It
+  still needs your touch and your PIN, so it is phishing, not silent theft:
+  only touch your key when you started the action in GLINT.
+- **The size of the file is visible.** The payload length is stored in the
+  header, unencrypted (it is authenticated, so it cannot be altered). A
+  sealed file reveals roughly how big its contents are.
+- **Not formally audited.** Standard primitives, verified against their
+  published vectors, assembled carefully, and reviewed once from outside —
+  but one author and no formal audit.
 
 ## Storing the shares
 

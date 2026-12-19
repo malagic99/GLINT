@@ -63,8 +63,9 @@ cp mac/Info.plist "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion $MIN_MACOS" "$APP/Contents/Info.plist"
 
 # The web app itself. Tests, launcher and service worker are not needed.
-cp index.html conceal.html selftest.html app.css icon.svg \
-   app.js glint.js container.js crypto.js shamir.js passphrase.js qrcode.js webauthn.js \
+cp index.html conceal.html selftest.html app.css conceal.css selftest.css icon.svg \
+   app.js glint.js container.js crypto.js scrypt-worker.js shamir.js passphrase.js \
+   qrcode.js webauthn.js conceal.js selftest.js sw-register.js \
    "$APP/Contents/Resources/web/"
 
 # App icon from icon.svg (Quick Look renders SVG; iconutil packs the sizes).

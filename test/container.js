@@ -81,6 +81,18 @@ const randomBuffer = (n) => {
   } catch (e) { bindingHeld = true; }
   check('header edit breaks a VALID recovery key (AAD binding)', bindingHeld);
 
+  // Chunk size byte: every header byte must be checked. It used to go
+  // unchecked, and 31 overflowed the streaming reader's buffer size.
+  console.log('Chunk-size byte');
+  const multi = await B.seal(randomBuffer(3 * 1048576), { passphrase: pass1, profile: 'fast' });
+  for (const v of [19, 21, 30, 31]) {
+    const bad = Uint8Array.from(multi.file);
+    bad[11] = v;
+    let message = '';
+    try { await B.open(bad, { passphrase: pass1 }); } catch (e) { message = e.message; }
+    check(`chunk size ${v} rejected up front`, /chunk size/.test(message));
+  }
+
   // Security key: user verification is recorded, and old files get a fallback
   console.log('Security key handling');
   const tokenA = new Uint8Array(32).fill(7), tokenB = new Uint8Array(32).fill(9);

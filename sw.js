@@ -10,7 +10,7 @@
  * changes with it. test/offline.js fails CI when the hash is stale; refresh it
  * with:  node test/offline.js --write
  */
-const CACHE_VERSION = 'glint-99f575de1bf2';
+const CACHE_VERSION = 'glint-b18feeff2278';
 const FILES = [
   './',
   './index.html',
@@ -18,13 +18,19 @@ const FILES = [
   './app.css',
   './container.js',
   './crypto.js',
+  './scrypt-worker.js',
   './shamir.js',
   './passphrase.js',
   './webauthn.js',
   './glint.js',
   './qrcode.js',
   './conceal.html',
+  './conceal.js',
+  './conceal.css',
   './selftest.html',
+  './selftest.js',
+  './selftest.css',
+  './sw-register.js',
   './manifest.webmanifest',
   './icon.svg'
 ];
