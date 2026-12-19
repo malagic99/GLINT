@@ -97,10 +97,13 @@
 
   // Returns a function the container calls with its slot salt, so the key is
   // touched at the exact moment its output is needed.
-  function tokenProvider(credentialId) {
+  // userVerification is left to webauthn.js ('required') except for files
+  // sealed before it was pinned.
+  function tokenProvider(credentialId, userVerification) {
     return function (slotSalt) {
       return GLINTToken.prfSalt(slotSalt).then(function (salt) {
-        return GLINTToken.evaluate(credentialId, salt);
+        return GLINTToken.evaluate(credentialId, salt,
+          userVerification ? { userVerification: userVerification } : {});
       });
     };
   }
@@ -234,6 +237,7 @@
     if (useKey) {
       options.credentialId = state.credential.credentialId;
       options.tokenSecret = tokenProvider(state.credential.credentialId);
+      options.tokenUv = true;   // recorded in the header: PIN always required
     }
 
     var finish = function () { $('lock').disabled = false; };
@@ -277,7 +281,8 @@
           if (!headerBytes) headerBytes = Uint8Array.from(chunk);
           return writable.write(chunk);
         },
-        close: function () { return writable.close(); }
+        close: function () { return writable.close(); },
+        abort: function () { return writable.abort(); }
       };
       var result = await GLINTBox.sealStream(input, sink, options);
       report(result, result.bytesWritten, headerBytes);
@@ -431,7 +436,15 @@
           return status($('unlock-status'),
             'This file needs a security key but records no credential.', 'bad');
         }
-        options.tokenSecret = tokenProvider(info.credentialId);
+        if (info.tokenUv) {
+          options.tokenSecret = tokenProvider(info.credentialId);
+        } else {
+          // Sealed under 'preferred': the key's secret depends on whether its
+          // PIN was checked then. Try that first; if a PIN has been set since,
+          // the second touch asks without the PIN check and gets the original.
+          options.tokenSecret = tokenProvider(info.credentialId, 'preferred');
+          options.tokenSecretFallback = tokenProvider(info.credentialId, 'discouraged');
+        }
       }
     }
 
@@ -508,8 +521,14 @@
     var text = $('img-text').value;
     var passphrase = $('img-pass').value;
     if (!text) return status($('img-status'), 'Type the message to hide first.', 'bad');
-    if (passphrase.length < 8) {
-      return status($('img-status'), 'Use a passphrase of at least 8 characters.', 'bad');
+    // Image mode has no security key and no recovery shares, so the passphrase
+    // is the only factor. It gets the same floor as the container, not a
+    // length check.
+    var imgStrength = GLINTPassphrase.estimate(passphrase);
+    if (imgStrength.bits < 40) {
+      return status($('img-status'), 'That passphrase is too weak (about ' +
+        imgStrength.bits + ' bits), and an image has no second factor to fall ' +
+        'back on. ' + imgStrength.advice, 'bad');
     }
 
     var options = { amplitude: Number($('img-amp').value) };
@@ -606,7 +625,8 @@
         pending = null;
         return rest.length ? inner.write(rest) : Promise.resolve();
       },
-      close: function () { return inner.close(); }
+      close: function () { return inner.close(); },
+      abort: function () { return inner.abort ? inner.abort() : Promise.resolve(); }
     };
   }
 
@@ -618,7 +638,8 @@
       var writable = await handle.createWritable();
       var sink = envelopeStrippingSink({
         write: function (chunk) { return writable.write(chunk); },
-        close: function () { return writable.close(); }
+        close: function () { return writable.close(); },
+        abort: function () { return writable.abort(); }
       });
       var result = await GLINTBox.openStream(state.sealedFile.file, sink, options);
       status($('unlock-status'),
@@ -748,9 +769,13 @@
     });
   });
 
+  updateKeyUi();
   if (!GLINTToken.isAvailable()) {
     $('enrol').disabled = true;
-    $('key-state').textContent = 'Security keys need HTTPS or localhost';
+    $('use-key').checked = false;
+    $('use-key').disabled = true;
+    $('key-state').textContent = window.GLINT_NATIVE_APP
+      ? 'Security keys are not available in this build'
+      : 'Security keys need HTTPS or localhost';
   }
-  updateKeyUi();
 })();

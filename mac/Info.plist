@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>GLINT</string>
+  <key>CFBundleDisplayName</key><string>GLINT</string>
+  <key>CFBundleIdentifier</key><string>local.glint.app</string>
+  <key>CFBundleExecutable</key><string>GLINT</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>GLINT</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <!-- Files this app writes are marked as downloaded, so Gatekeeper checks
+       them before they run. GLINT.swift also sets it on each download. -->
+  <key>LSFileQuarantineEnabled</key><true/>
+  <key>NSHumanReadableCopyright</key><string>MIT licence. Runs entirely offline.</string>
+</dict>
+</plist>

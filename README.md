@@ -36,15 +36,93 @@ leak.
 
 ## Using it
 
-Serve the folder — WebAuthn needs HTTPS or localhost, so opening the files
-directly will not work:
+**Double-click `GLINT.command`.** It serves the folder on localhost and opens
+your browser. Close the window to stop it.
+
+macOS strips the executable bit from files downloaded or uploaded through a
+browser, so once — and only once — run:
 
 ```bash
-python3 -m http.server 8000
+chmod +x GLINT.command
 ```
 
-- **http://localhost:8000/** — lock and unlock files
-- **http://localhost:8000/selftest.html** — the dry run described below
+After that it is a double-click forever.
+
+### Then stop needing even that
+
+With GLINT open in Chrome or Edge, choose **Install GLINT** from the address
+bar or the ⋮ menu. It becomes an application in your Dock, and — because
+everything is cached by a service worker — **it opens and works with the
+launcher stopped and the network unplugged**. Verified: with the local server
+killed, the app still loads and encrypts.
+
+Two things to know about that:
+
+- The install is pinned to `http://localhost:8710`, so keep using the
+  launcher's default port. If 8710 is busy it moves up, and the installed app
+  will need the launcher running again.
+- To pick up an update, run the launcher once with the new files in place, so
+  the service worker can refresh its cache. This works because the cache's
+  name is a hash of the app's files: any change to them changes `sw.js`,
+  which is what tells the browser to update. After editing any cached file,
+  run `node test/offline.js --write` — CI fails if you forget.
+
+### Or as a standalone Mac app
+
+```bash
+./build-mac-app.sh
+```
+
+builds `dist/GLINT.app` (about 5 MB) with Xcode's command line tools.
+It runs on the macOS major version Homebrew built libfido2 for — usually
+your own — which the script reads from the libraries and writes into the
+app; supporting older Macs means building the libraries from source with
+`MACOSX_DEPLOYMENT_TARGET` set. It
+needs no browser, no server and no network: the pages are served from inside
+the app through a private `glint://` address, which WebKit treats as secure.
+Files it saves are marked as downloaded, so macOS checks them before they
+run. Drag it to Applications. It is ad-hoc signed, so on another Mac the first
+launch needs right-click → Open.
+
+**Security keys work in the app too.** Its web view cannot reach a key
+(macOS keeps that for apps Apple grants a browser entitlement), so the app
+talks to the key directly over USB with Yubico's
+[libfido2](https://github.com/Yubico/libfido2), which `build-mac-app.sh`
+links in (`brew install libfido2` first). It returns exactly what the
+browser would — same relying party (`localhost`), same WebAuthn PRF salt
+transform, same PIN rule — so a key enrolled in either place works in both,
+and files sealed in the browser open in the app. The PIN is asked for in a
+native dialog. With several keys plugged in, the app silently asks each one
+whether it holds the file's credential and uses that one.
+
+Downloads go straight to `~/Downloads`.
+
+### Why a server at all
+
+Opening `index.html` directly gives the page no secure context, and browsers
+switch off WebCrypto and security keys entirely. A local server is the
+smallest thing that makes them available.
+
+### One origin, forever
+
+Your security key needs a **PIN**, and GLINT asks for it every time. A
+key's secret differs depending on whether its PIN was checked, so leaving
+that to chance (as files made before this did) meant that setting a PIN
+later — some websites insist — locked the key out of earlier files. New
+files record that the PIN is required. Older files still open: if the first
+touch does not fit, GLINT asks once more without the PIN check, which
+returns the key's original secret.
+
+A security key's credential belongs to the origin it was enrolled on.
+`localhost` and a hosted address are different origins, so a key enrolled on
+one is invisible to the other, and files sealed with it cannot be opened
+there. Recovery shares still work, but the key will not. Pick one address and
+stay on it — the launcher always uses `localhost` for exactly this reason,
+and never `127.0.0.1`, which counts as different again.
+
+- **http://localhost:8710/** — lock and unlock files
+- **http://localhost:8710/selftest.html** — the dry run described below
+- **http://localhost:8710/conceal.html** — hide data in a photograph
 
 The interface has four tabs. **Lock** encrypts a file or a typed message and
 downloads a `.glintbox`, then shows the three recovery shares as text and as
@@ -113,6 +191,9 @@ trivially crackable key.
 | `conceal.html` | Hide encrypted data inside a photograph |
 | `index.html`, `app.js`, `app.css` | The interface |
 | `qrcode.js` | QR encoder, for printing recovery shares |
+| `GLINT.command` | Double-click launcher for macOS |
+| `mac/`, `build-mac-app.sh` | Standalone macOS app; `mac/SecurityKey.swift` talks to keys via libfido2 |
+| `sw.js`, `manifest.webmanifest`, `icon.svg` | Offline app install |
 
 ## Testing
 
@@ -129,6 +210,7 @@ node test/shares.js      # share checksums and file tags
 node test/passphrase.js  # generator entropy and distribution
 node test/stream.js      # streaming, format compatibility, memory
 node test/coverage.js    # every suite is actually wired into CI
+node test/offline.js     # the offline cache version matches the files
 ```
 
 That last one exists because of a real failure: for two commits the workflow
@@ -184,8 +266,8 @@ bytes per codeword):
 | JPEG quality 90 → 20 | recovered, **zero** corrections needed |
 | Saved twice (q85 then q75) | recovered, zero corrections |
 | Downscaled 50% and back | recovered, zero corrections |
-| Top 18% blacked out | recovered, 31 corrections |
-| 0.5% of pixels blown white | recovered, 44 corrections |
+| Top 18% blacked out | recovered, 30 corrections |
+| 0.5% of pixels blown white | recovered, 37 corrections |
 | JPEG quality 15 | lost |
 | Top 36% blacked out | lost |
 | 2% of pixels blown white | lost |
@@ -195,6 +277,12 @@ bytes per codeword):
 
 `conceal.html` is the focused tool for this: drop a photo, hide an encrypted
 message or file inside it, and see exactly what changed before you save.
+
+Masking applies **only when there is a carrier**. A standalone code is a
+uniform field, so every block reads as flat and masking would quietly halve
+the amplitude — protecting an eye that has nothing to look at. Measured: it
+moved the standalone JPEG limit from q20 to q40 and lost the scattered-noise
+case entirely, so it is now off by default without a carrier photo.
 
 Two things keep it clean. **Perceptual masking** sets the amplitude per block
 from how busy that block is — quiet in flat sky where the eye would notice,
@@ -222,6 +310,20 @@ That is a property of sign-based encoding, not something tuning fixes. The
 
 Capacity scales with the picture: about 2.2 KB in a 1024×768 image, about
 35 KB in a 4000×3000 phone photo.
+
+### The passphrase is the only factor here
+
+Image mode has no security key slot and no recovery shares. That makes the
+passphrase the whole of the defence, so it now carries the same 40-bit floor
+as the container and both pages offer the generator.
+
+It also now derives with **scrypt** rather than PBKDF2. PBKDF2 is not
+memory-hard, so a GPU farm is on the order of a hundred times more effective
+per pound against it. Concretely, against 600k-iteration PBKDF2 a rented
+thousand-GPU cluster manages roughly 10⁷ guesses a second — which cracks a
+40-bit passphrase in about **31 hours**, and a 90-bit generated one never.
+Images written before this change record PBKDF2 in their header flag and
+still open; new ones are scrypt.
 
 **This is concealment, not undetectability.** The payload is encrypted with
 AES-256-GCM regardless, so the content is safe either way — but someone who

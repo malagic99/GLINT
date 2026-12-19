@@ -109,6 +109,27 @@ const hex = a => Buffer.from(a).toString('hex');
   } catch (e) { truncCaught = true; }
   check('truncated file rejected', truncCaught);
 
+  console.log('A file that changes size mid-encryption is refused');
+  // Declared 1.5 MB, delivers 1.4 MB: same chunk count, so only a byte count
+  // catches it. Before the fix this sealed "successfully" into a file that
+  // could never be opened.
+  for (const [label, real, declared] of [['shrank', 1400000, 1500000], ['grew', 1600000, 1500000]]) {
+    let aborted = false, refused = false;
+    const sink = Object.assign(collectingSink(), { abort() { aborted = true; return Promise.resolve(); } });
+    try {
+      await B.sealStream({ stream: new Blob([new Uint8Array(real)]).stream(), length: declared },
+        sink, { passphrase: PASS, profile: 'fast' });
+    } catch (e) { refused = /changed size/.test(e.message); }
+    check(`file that ${label} is refused, and the partial output discarded`, refused && aborted);
+  }
+
+  let openAborted = false;
+  const abortingSink = Object.assign(discardingSink(), { abort() { openAborted = true; return Promise.resolve(); } });
+  try {
+    await B.openStream(new Blob([damaged]), abortingSink, { passphrase: PASS });
+  } catch (e) { /* expected */ }
+  check('a failed decrypt discards what it had written', openAborted);
+
   console.log('Memory — the point of the exercise');
   const SIZE = 512 * 1024 * 1024;   // 512 MB, never held in full by the test
   const before = process.memoryUsage().rss;
