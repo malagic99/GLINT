@@ -208,11 +208,10 @@
 
   /* ------------------------------------------------------------ header */
 
-  // The core is every parameter that governs decryption, without the wrapped
-  // keys. It is fed as AAD to both the slot wrapping and every chunk, so any
-  // edit to the cost parameters, flags, nonce prefix or length fails
-  // authentication instead of quietly weakening the file.
-  function buildCore(profile, flags, slotMeta, prefix, payloadLength) {
+  // The fixed fields every header starts with. Written in ONE place so the
+  // stored header and the authenticated core cannot drift apart: an earlier
+  // copy-paste of these lines left the chunk-size byte unauthenticated.
+  function fixedFields(profile, flags, prefix, payloadLength, slotCount) {
     var params = PROFILES[profile];
     var fixed = new Uint8Array(7 + 1 + 1 + 1 + 1 + 1 + 1 + 7 + 8 + 1);
     var view = new DataView(fixed.buffer);
@@ -227,8 +226,17 @@
     fixed.set(prefix, at); at += 7;
     view.setUint32(at, Math.floor(payloadLength / 4294967296)); at += 4;
     view.setUint32(at, payloadLength >>> 0); at += 4;
-    fixed[at++] = slotMeta.length;
-    return concat([fixed].concat(slotMeta.map(function (m) { return m; })));
+    fixed[at++] = slotCount;
+    return fixed;
+  }
+
+  // The core is every parameter that governs decryption, without the wrapped
+  // keys. It is fed as AAD to both the slot wrapping and every chunk, so any
+  // edit to the cost parameters, flags, nonce prefix or length fails
+  // authentication instead of quietly weakening the file.
+  function buildCore(profile, flags, slotMeta, prefix, payloadLength) {
+    return concat([fixedFields(profile, flags, prefix, payloadLength, slotMeta.length)]
+      .concat(slotMeta));
   }
 
   // type | salt | nonce | credential id length | credential id
@@ -246,23 +254,7 @@
   }
 
   function buildHeader(profile, flags, slots, prefix, payloadLength) {
-    var params = PROFILES[profile];
-    var fixed = new Uint8Array(7 + 1 + 1 + 1 + 1 + 1 + 1 + 7 + 8 + 1);
-    var view = new DataView(fixed.buffer);
-    var at = 0;
-    fixed.set(MAGIC, at); at += MAGIC.length;
-    fixed[at++] = FORMAT;
-    fixed[at++] = params.logN;
-    fixed[at++] = params.r;
-    fixed[at++] = params.p;
-    fixed[at++] = params.chunkLog;
-    fixed[at++] = flags;
-    fixed.set(prefix, at); at += 7;
-    view.setUint32(at, Math.floor(payloadLength / 4294967296)); at += 4;
-    view.setUint32(at, payloadLength >>> 0); at += 4;
-    fixed[at++] = slots.length;
-
-    var parts = [fixed];
+    var parts = [fixedFields(profile, flags, prefix, payloadLength, slots.length)];
     slots.forEach(function (slot) {
       parts.push(slotMetaBytes(slot), slot.wrapped);
     });
@@ -294,6 +286,12 @@
       }
     });
     if (!profile) throw new Error('Unrecognised cost parameters in this file.');
+    // The core is rebuilt from the profile, so every byte in the file must
+    // match it — otherwise that byte would go unauthenticated. The chunk size
+    // once did: a bad value only failed later, or overflowed the buffer size.
+    if (chunkLog !== PROFILES[profile].chunkLog) {
+      throw new Error('Unrecognised chunk size in this file — it has been altered or damaged.');
+    }
 
     var slots = [];
     for (var s = 0; s < slotCount; s++) {
@@ -635,16 +633,26 @@
    * `file` is a Blob or File; only one chunk is held at a time.
    */
   async function openStream(file, sink, options) {
+    var opener;
     try {
-      return await openStreamInner(file, sink, options || {});
+      opener = await prepareOpen(file, options || {});
     } catch (e) {
-      await abortSink(sink);   // never leave half a decrypted file behind
+      await abortSink(sink);   // e.g. wrong passphrase: nothing to keep
       throw e;
     }
+    return opener.streamTo(sink, (options || {}).onProgress);
   }
 
-  async function openStreamInner(file, sink, options) {
-
+  /**
+   * prepareOpen(file, options) -> {payloadLength, firstChunk(), streamTo(sink, onProgress)}
+   *
+   * Does the slow part (key derivation, the security-key touch) once, then
+   * lets the caller look at the start of the plaintext before choosing where
+   * to write it. That is how the original filename — stored inside the
+   * encrypted payload — can name the saved file without ever appearing on
+   * the sealed one. The keys live only in this closure.
+   */
+  async function prepareOpen(file, options) {
     // The header is small but variable; 8 KB covers any slot layout.
     var front = new Uint8Array(await file.slice(0, Math.min(8192, file.size)).arrayBuffer());
     var header = parseHeader(front);
@@ -654,32 +662,49 @@
       throw new Error('This file needs its security key.');
     }
 
-    var dataKey = await unwrapDataKey(header, options);
-
-    var keys = await payloadKeys(dataKey, cascade);
+    var keys = await payloadKeys(await unwrapDataKey(header, options), cascade);
     var chunkSize = 1 << header.chunkLog;
     var chunkCount = Math.max(1, Math.ceil(header.payloadLength / chunkSize));
     var body = file.slice(header.headerLength);
-    var index = 0;
-    var written = 0;
 
-    for await (var sealed of exactChunks(body.stream(), chunkSize + TAG_BYTES)) {
-      var isFinal = index === chunkCount - 1;
-      var plain;
+    async function open(index, sealed) {
       try {
-        plain = await openChunk(keys, header.prefix, index, isFinal, sealed, cascade, header.core);
+        return await openChunk(keys, header.prefix, index, index === chunkCount - 1,
+          sealed, cascade, header.core);
       } catch (e) {
         throw new Error('This file has been altered or damaged (chunk ' + index + ').');
       }
-      await sink.write(plain);
-      written += plain.length;
-      index++;
-      if (options.onProgress) options.onProgress(index / chunkCount);
     }
 
-    if (written !== header.payloadLength) throw new Error('This file is truncated.');
-    await sink.close();
-    return { bytesWritten: written };
+    return {
+      payloadLength: header.payloadLength,
+
+      // The first chunk, authenticated, so its contents can be trusted.
+      firstChunk: async function () {
+        var sealed = new Uint8Array(await body.slice(0, chunkSize + TAG_BYTES).arrayBuffer());
+        return open(0, sealed);
+      },
+
+      streamTo: async function (sink, onProgress) {
+        try {
+          var index = 0;
+          var written = 0;
+          for await (var sealed of exactChunks(body.stream(), chunkSize + TAG_BYTES)) {
+            var plain = await open(index, sealed);
+            await sink.write(plain);
+            written += plain.length;
+            index++;
+            if (onProgress) onProgress(index / chunkCount);
+          }
+          if (written !== header.payloadLength) throw new Error('This file is truncated.');
+          await sink.close();
+          return { bytesWritten: written };
+        } catch (e) {
+          await abortSink(sink);   // never leave half a decrypted file behind
+          throw e;
+        }
+      }
+    };
   }
 
   /**
@@ -708,6 +733,7 @@
     open: open,
     sealStream: sealStream,
     openStream: openStream,
+    prepareOpen: prepareOpen,
     withPrefix: withPrefix,
     inspect: inspect,
     parseHeader: parseHeader,

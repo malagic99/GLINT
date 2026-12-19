@@ -22,7 +22,9 @@ final class BundleSchemeHandler: NSObject, WKURLSchemeHandler {
         var path = url.path
         if path.isEmpty || path == "/" { path = "/index.html" }
         let file = webRoot.appendingPathComponent(String(path.dropFirst())).standardizedFileURL
-        guard file.path.hasPrefix(webRoot.standardizedFileURL.path),
+        // The trailing "/" matters: without it a sibling folder such as
+        // "web2" would also pass the check.
+        guard file.path.hasPrefix(webRoot.standardizedFileURL.path + "/"),
               let data = try? Data(contentsOf: file) else { return fail(task) }
 
         let mime = UTType(filenameExtension: file.pathExtension)?.preferredMIMEType

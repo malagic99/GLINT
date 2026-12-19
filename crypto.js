@@ -98,9 +98,64 @@
   /**
    * scrypt(password, salt, N, r, p, dkLen) -> Promise<Uint8Array>
    * N must be a power of two. Memory used is roughly 128 * N * r bytes.
+   *
+   * In a page, it runs in a Web Worker: derivation takes seconds and up to
+   * 1 GB, and on the main thread it froze the page — including the "Touch
+   * your security key" prompt meant to be on screen. Each call gets a fresh
+   * worker that is discarded afterwards, so the memory is returned at once.
+   * Where a worker cannot start (Node, a file:// page), it runs inline.
    */
   function scrypt(password, salt, N, r, p, dkLen) {
     if (N < 2 || (N & (N - 1)) !== 0) throw new Error('scrypt: N must be a power of 2');
+    if (!WORKER_URL) return scryptInline(password, salt, N, r, p, dkLen);
+    return scryptInWorker(password, salt, N, r, p, dkLen).catch(function (e) {
+      if (e && e.workerUnavailable) return scryptInline(password, salt, N, r, p, dkLen);
+      throw e;
+    });
+  }
+
+  // Only a page's own copy of this file hands work to a worker; the worker's
+  // copy (and Node's) has no document, so it runs inline.
+  var WORKER_URL = (function () {
+    if (typeof document === 'undefined' || typeof Worker !== 'function') return null;
+    var script = document.currentScript;
+    if (!script || !script.src) return null;
+    return new URL('scrypt-worker.js', script.src).href;
+  })();
+
+  function scryptInWorker(password, salt, N, r, p, dkLen) {
+    return new Promise(function (resolve, reject) {
+      var worker;
+      try {
+        worker = new Worker(WORKER_URL);
+      } catch (e) {
+        return reject({ workerUnavailable: true });
+      }
+      var answered = false;
+      worker.onmessage = function (event) {
+        answered = true;
+        worker.terminate();
+        if (event.data && event.data.key) return resolve(new Uint8Array(event.data.key));
+        var megabytes = Math.round(128 * N * r / 1048576);
+        reject(new Error(event.data && /memory|allocation|Array buffer/i.test(event.data.error)
+          ? 'Not enough free memory for this key derivation (it needs about ' +
+            megabytes + ' MB). Close other apps or tabs, or use a machine with more memory.'
+          : 'Key derivation failed: ' + (event.data && event.data.error)));
+      };
+      worker.onerror = function (event) {
+        if (event && event.preventDefault) event.preventDefault();
+        worker.terminate();
+        // Failing before any answer means the worker never ran: fall back.
+        reject(answered ? new Error('Key derivation failed.') : { workerUnavailable: true });
+      };
+      worker.postMessage({
+        password: Uint8Array.from(password), salt: Uint8Array.from(salt),
+        N: N, r: r, p: p, dkLen: dkLen
+      });
+    });
+  }
+
+  function scryptInline(password, salt, N, r, p, dkLen) {
     var blockLen = 128 * r;
     return pbkdf2Sha256(password, salt, 1, p * blockLen).then(function (B) {
       var words = new Uint32Array(B.buffer, B.byteOffset, B.byteLength / 4);

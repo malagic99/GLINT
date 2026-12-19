@@ -2,6 +2,9 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <!-- Only this folder's own files may run or load, and nothing may be sent
+       anywhere: a script that got in could not post decrypted data out. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; worker-src 'self'; manifest-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>GLINT — encrypted personal storage</title>
   <meta name="description" content="Encrypt files with a passphrase and a hardware security key. Recovery is split 2-of-3. Runs entirely in your browser." />
@@ -63,7 +66,7 @@
       <select id="profile">
         <option value="fast">Fast — 16 MB derivation, single cipher</option>
         <option value="strong" selected>Strong — 128 MB derivation, cipher cascade</option>
-        <option value="paranoid">Paranoid — 1 GB derivation, cipher cascade</option>
+        <option value="paranoid">Paranoid — 1 GB derivation, cipher cascade (every device that opens it needs ~1 GB free)</option>
       </select>
     </label>
 
@@ -115,6 +118,7 @@
     </div>
 
     <button type="button" class="btn primary" id="unlock">Decrypt and download</button>
+    <button type="button" class="btn primary" id="unlock-save" hidden>Save</button>
     <p class="status" id="unlock-status"></p>
 
     <h3 class="sub-head">Check a single share</h3>
@@ -209,14 +213,6 @@
 <script src="glint.js"></script>
 <script src="qrcode.js"></script>
 <script src="app.js"></script>
-<script>
-  // Cached for offline use, so the tool keeps working with no network and the
-  // code cannot change between sessions without an explicit update.
-  if ('serviceWorker' in navigator) {
-    window.addEventListener('load', function () {
-      navigator.serviceWorker.register('sw.js').catch(function () { /* fine without it */ });
-    });
-  }
-</script>
+<script src="sw-register.js"></script>
 </body>
 </html>

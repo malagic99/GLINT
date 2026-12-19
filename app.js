@@ -13,7 +13,8 @@
     plainFile: null,      // {name, bytes} staged for locking
     sealedFile: null,     // {name, bytes} staged for unlocking
     credential: null,     // enrolled security key
-    lastResult: null      // most recent seal, for the shares panel
+    lastResult: null,     // most recent seal, for the shares panel
+    pendingOpen: null     // an unlocked file waiting for "Save" (streaming only)
   };
 
   /* ------------------------------------------------------ payload envelope */
@@ -65,6 +66,20 @@
     if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB';
     if (bytes < 1073741824) return (bytes / 1048576).toFixed(1) + ' MB';
     return (bytes / 1073741824).toFixed(2) + ' GB';
+  }
+
+  // The sealed file's name must not give away what is inside it, so it never
+  // reuses the original. The original travels encrypted in the envelope.
+  function sealedFileName() {
+    var d = new Date();
+    var pad = function (n) { return String(n).padStart(2, '0'); };
+    return 'glint-' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) +
+      '-' + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds()) + '.glintbox';
+  }
+
+  // Reads the original name from the start of a decrypted payload.
+  function envelopeName(firstBytes) {
+    return unwrapPayload(firstBytes).name;
   }
 
   function download(bytes, name) {
@@ -268,7 +283,7 @@
 
     if (canStreamToDisk) {
       var handle = await window.showSaveFilePicker({
-        suggestedName: source.name + '.glintbox',
+        suggestedName: sealedFileName(),
         types: [{ description: 'GLINT container', accept: { 'application/octet-stream': ['.glintbox'] } }]
       });
       var writable = await handle.createWritable();
@@ -307,7 +322,7 @@
     var url = URL.createObjectURL(blob);
     var link = document.createElement('a');
     link.href = url;
-    link.download = source.name + '.glintbox';
+    link.download = sealedFileName();
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -377,6 +392,7 @@
   /* ----------------------------------------------------------- unlocking */
 
   function stageSealed(file) {
+    clearPendingOpen();
     readFile(file).then(function (bytes) {
       state.sealedFile = { name: file.name, bytes: bytes, file: file };
       var info;
@@ -392,7 +408,8 @@
         'Profile: ' + info.profile +
         ' · cascade: ' + (info.cascade ? 'yes' : 'no') +
         ' · security key: ' + (info.needsToken ? 'required' : 'not used') +
-        ' · payload: ' + formatSize(info.payloadLength);
+        ' · payload: ' + formatSize(info.payloadLength) +
+        (info.profile === 'paranoid' ? ' · needs about 1 GB of free memory to open' : '');
       status($('unlock-status'), '');
     }).catch(function (error) { status($('unlock-status'), error.message, 'bad'); });
   }
@@ -402,6 +419,7 @@
   });
 
   $('recovery-toggle').addEventListener('change', function () {
+    clearPendingOpen();
     $('recovery-fields').hidden = !this.checked;
     $('passphrase-fields').hidden = this.checked;
   });
@@ -630,21 +648,24 @@
     };
   }
 
+  // Streaming unlock is two clicks. The first does the slow part (scrypt,
+  // the key touch) and reads the original name from the first decrypted
+  // chunk; the second opens the save dialog with that name. One click cannot
+  // do both: the browser's permission to show a save dialog lapses within
+  // seconds of the click, long before key derivation finishes.
   async function unlockWith(options, started) {
-    var sealedName = state.sealedFile.name.replace(/\.glintbox$/i, '') || 'recovered';
-
     if (canStreamToDisk) {
-      var handle = await window.showSaveFilePicker({ suggestedName: sealedName });
-      var writable = await handle.createWritable();
-      var sink = envelopeStrippingSink({
-        write: function (chunk) { return writable.write(chunk); },
-        close: function () { return writable.close(); },
-        abort: function () { return writable.abort(); }
-      });
-      var result = await GLINTBox.openStream(state.sealedFile.file, sink, options);
+      var opener = await GLINTBox.prepareOpen(state.sealedFile.file, options);
+      var first = await opener.firstChunk();
+      var name = envelopeName(first);
+      first.fill(0);
+      state.pendingOpen = { opener: opener, name: name };
+      $('unlock').hidden = true;
+      $('unlock-save').hidden = false;
+      $('unlock-save').textContent = 'Save “' + name + '”';
       status($('unlock-status'),
-        'Opened ' + formatSize(result.bytesWritten) + ' in ' +
-        ((performance.now() - started) / 1000).toFixed(1) + ' s.', 'good');
+        'Unlocked in ' + ((performance.now() - started) / 1000).toFixed(1) + ' s. ' +
+        'Choose where to save it.', 'good');
       return;
     }
 
@@ -655,6 +676,40 @@
       'Opened in ' + ((performance.now() - started) / 1000).toFixed(1) +
       ' s. Downloaded as ' + original.name, 'good');
   }
+
+  function clearPendingOpen() {
+    state.pendingOpen = null;
+    $('unlock-save').hidden = true;
+    $('unlock').hidden = false;
+  }
+
+  $('unlock-save').addEventListener('click', async function () {
+    var pending = state.pendingOpen;
+    if (!pending) return;
+    var started = performance.now();
+    try {
+      var handle = await window.showSaveFilePicker({ suggestedName: pending.name });
+      var writable = await handle.createWritable();
+      var sink = envelopeStrippingSink({
+        write: function (chunk) { return writable.write(chunk); },
+        close: function () { return writable.close(); },
+        abort: function () { return writable.abort(); }
+      });
+      $('unlock-save').disabled = true;
+      var result = await pending.opener.streamTo(sink, function (fraction) {
+        status($('unlock-status'), 'Decrypting… ' + Math.round(fraction * 100) + '%');
+      });
+      clearPendingOpen();
+      status($('unlock-status'),
+        'Saved ' + formatSize(result.bytesWritten) + ' as ' + pending.name + ' in ' +
+        ((performance.now() - started) / 1000).toFixed(1) + ' s.', 'good');
+    } catch (error) {
+      if (error && error.name === 'AbortError') status($('unlock-status'), 'Not saved.');
+      else { clearPendingOpen(); status($('unlock-status'), error.message, 'bad'); }
+    } finally {
+      $('unlock-save').disabled = false;
+    }
+  });
 
   /* -------------------------------------------------------- share checker */
 
