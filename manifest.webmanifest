@@ -1,0 +1,18 @@
+{
+  "name": "GLINT — encrypted personal storage",
+  "short_name": "GLINT",
+  "description": "Encrypt files with a passphrase and a hardware key. Recovery split 2-of-3. Everything happens on this machine.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#04050d",
+  "theme_color": "#04050d",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

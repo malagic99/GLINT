@@ -1,3 +1,4 @@
+require('../crypto.js');   // scrypt lives here
 require('../glint.js');
 const hex = a => Array.from(a).map(b=>b.toString(16).padStart(2,'0')).join('');
 let pass=0, fail=0;
@@ -67,6 +68,20 @@ const check=(n,c)=>{ if(c){pass++; console.log('  PASS  '+n);} else {fail++; con
     await GLINT.encode(bulky, secret, { carrier: { rgba: carrier, width: W, height: H } });
     check('carrier too small is refused', false);
   } catch (e) { check('carrier too small is refused', /too small/i.test(e.message)); }
+
+  // Images written before scrypt must still open: the header flag says which
+  // derivation was used, so old files are not stranded by the upgrade.
+  const legacy = JSON.parse(require('fs').readFileSync(__dirname + '/legacy.json', 'utf8'));
+  const legacyPixels = new Uint8ClampedArray(require('fs').readFileSync(__dirname + '/legacy.bin'));
+  const reopened = await GLINT.decode(
+    { width: legacy.w, height: legacy.h, data: legacyPixels }, 'legacy passphrase 12345');
+  check('a PBKDF2-era image still opens', dec.decode(reopened.bytes) === legacy.msg);
+
+  // And new images are scrypt-derived, which the flag byte records.
+  const fresh = await GLINT.encode(enc.encode('fresh scrypt image'), secret, {});
+  const freshOut = await GLINT.decode(
+    { width: fresh.width, height: fresh.height, data: fresh.rgba }, secret);
+  check('a new image round-trips under scrypt', dec.decode(freshOut.bytes) === 'fresh scrypt image');
 
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
 })();

@@ -38,3 +38,6 @@ jobs:
 
       - name: Streaming and memory
         run: node test/stream.js
+
+      - name: Offline cache tracks the app's files
+        run: node test/offline.js

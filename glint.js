@@ -8,6 +8,10 @@
  * signal rather than destroying it, and the codes survive screenshots and
  * recompression.
  *
+ * Requires crypto.js for scrypt. Images written before the scrypt upgrade
+ * used PBKDF2 and still open without it, but writing a new one will refuse
+ * rather than quietly fall back to the weaker derivation.
+ *
  * Exposes: GLINT.encode(bytes, passphrase, opts) -> {width, height, rgba}
  *          GLINT.decode(imageData, passphrase)   -> bytes
  * plus the text/byte and compression helpers the UI needs.
@@ -20,6 +24,16 @@
   var BLOCK = 8;               // JPEG's DCT block size — do not change
   var HEADER_BYTES = 40;       // magic, version, flags, length, salt, iv
   var PBKDF2_ITERATIONS = 600000;
+
+  // Image mode has no second factor and no recovery slot: the passphrase is
+  // the only thing between an attacker and the payload. PBKDF2 is not
+  // memory-hard, so a GPU farm is roughly a hundred times more effective
+  // against it than against the container's scrypt. New images therefore use
+  // scrypt and set this flag; images written before it still read as PBKDF2.
+  var FLAG_SCRYPT = 1;
+  var SCRYPT_LOG_N = 17;   // 128 MB per guess
+  var SCRYPT_R = 8;
+  var SCRYPT_P = 1;
 
   /* ------------------------------------------------------ GF(256) / RS */
 
@@ -307,8 +321,24 @@
     return out;
   }
 
-  function deriveKey(passphrase, salt) {
+  function deriveKey(passphrase, salt, flags) {
     var encoder = new TextEncoder();
+
+    if (flags & FLAG_SCRYPT) {
+      if (!global.GLINTCrypto || !global.GLINTCrypto.scrypt) {
+        // Fail loudly rather than fall back to something weaker, which would
+        // look identical to the user.
+        return Promise.reject(new Error(
+          'This image needs scrypt, which lives in crypto.js — include it alongside glint.js.'));
+      }
+      return global.GLINTCrypto
+        .scrypt(encoder.encode(passphrase), salt, 1 << SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P, 32)
+        .then(function (raw) {
+          return global.crypto.subtle.importKey(
+            'raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+        });
+    }
+
     return global.crypto.subtle
       .importKey('raw', encoder.encode(passphrase), 'PBKDF2', false, ['deriveKey'])
       .then(function (material) {
@@ -436,7 +466,9 @@
       .then(function (compressed) {
         var salt = randomBytes(16);
         var iv = randomBytes(12);
-        return deriveKey(passphrase, salt).then(function (key) {
+        // New images always use scrypt; the flag records it so old ones stay
+        // readable.
+        return deriveKey(passphrase, salt, FLAG_SCRYPT).then(function (key) {
           return global.crypto.subtle
             .encrypt({ name: 'AES-GCM', iv: iv }, key, compressed)
             .then(function (buffer) {
@@ -445,7 +477,7 @@
         });
       })
       .then(function (sealed) {
-        var header = buildHeader(0, sealed.cipher.length, sealed.salt, sealed.iv);
+        var header = buildHeader(FLAG_SCRYPT, sealed.cipher.length, sealed.salt, sealed.iv);
 
         // The header gets its OWN Reed-Solomon codeword rather than sharing
         // the first one with the ciphertext. The decoder must recover it
@@ -483,7 +515,12 @@
         var bits = bytesToBits(coded);
         var grid = layout(width, height);
 
-        var adaptive = opts.adaptive !== false;
+        // Perceptual masking only helps when there is a picture to hide in. A
+        // standalone code is a uniform field, so every block reads as flat and
+        // masking would quietly halve the amplitude — protecting an eye that
+        // has nothing to look at, and costing real robustness. Measured: it
+        // moved the JPEG limit from q20 to q40.
+        var adaptive = opts.adaptive === undefined ? !!opts.carrier : opts.adaptive;
         for (var cell = 0; cell < grid.cells; cell++) {
           var ox = (cell % grid.cols) * BLOCK;
           var oy = Math.floor(cell / grid.cols) * BLOCK;
@@ -569,7 +606,7 @@
     // header look like a clean read.
     var totalCorrected = headerBlock.corrected + recovered.corrected;
 
-    return deriveKey(passphrase, header.salt)
+    return deriveKey(passphrase, header.salt, header.flags)
       .then(function (key) {
         return global.crypto.subtle.decrypt({ name: 'AES-GCM', iv: header.iv }, key, cipher);
       })

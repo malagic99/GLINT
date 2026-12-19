@@ -81,6 +81,47 @@ const randomBuffer = (n) => {
   } catch (e) { bindingHeld = true; }
   check('header edit breaks a VALID recovery key (AAD binding)', bindingHeld);
 
+  // Security key: user verification is recorded, and old files get a fallback
+  console.log('Security key handling');
+  const tokenA = new Uint8Array(32).fill(7), tokenB = new Uint8Array(32).fill(9);
+  const small = randomBuffer(5000);
+  const pinned = await B.seal(small, { passphrase: pass1, tokenSecret: tokenA, tokenUv: true, profile: 'fast' });
+  const pinnedInfo = B.inspect(pinned.file);
+  check('new key files record that the PIN is required', pinnedInfo.needsToken && pinnedInfo.tokenUv);
+  check('opens with the right key response',
+    hex(await B.open(pinned.file, { passphrase: pass1, tokenSecret: tokenA })) === hex(small));
+
+  const stripped = Uint8Array.from(pinned.file);
+  stripped[12] &= ~4;             // clear the PIN-required flag
+  let flagBound = false;
+  try { await B.open(stripped, { passphrase: pass1, tokenSecret: tokenA }); } catch (e) { flagBound = true; }
+  check('PIN-required flag cannot be edited out (AAD binding)', flagBound);
+
+  const legacy = await B.seal(small, { passphrase: pass1, tokenSecret: tokenA, profile: 'fast' });
+  check('files without tokenUv are marked as legacy', !B.inspect(legacy.file).tokenUv);
+  let touches = 0;
+  const counted = bytes => () => { touches++; return Promise.resolve(bytes); };
+  const viaFallback = await B.open(legacy.file,
+    { passphrase: pass1, tokenSecret: counted(tokenB), tokenSecretFallback: counted(tokenA) });
+  check('legacy file opens through the fallback response (2 touches)',
+    hex(viaFallback) === hex(small) && touches === 2);
+  touches = 0;
+  await B.open(legacy.file,
+    { passphrase: pass1, tokenSecret: counted(tokenA), tokenSecretFallback: counted(tokenB) });
+  check('fallback is not used when the first response fits (1 touch)', touches === 1);
+  let bothWrong = false;
+  try {
+    await B.open(legacy.file, { passphrase: pass1, tokenSecret: tokenB, tokenSecretFallback: tokenB });
+  } catch (e) { bothWrong = /Wrong passphrase/.test(e.message); }
+  check('wrong key with wrong fallback is still refused', bothWrong);
+
+  let cancelName = null;
+  const cancelled = () => { const e = new Error('cancelled'); e.name = 'AbortError'; return Promise.reject(e); };
+  try { await B.open(pinned.file, { passphrase: pass1, tokenSecret: cancelled }); }
+  catch (e) { cancelName = e.name; }
+  check('a cancelled key touch is reported as cancelled, not as a wrong passphrase',
+    cancelName === 'AbortError');
+
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);
 })();

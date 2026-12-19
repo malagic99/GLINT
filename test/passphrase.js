@@ -35,5 +35,29 @@ check('"12345678" is weak', P.estimate('12345678').bits < 40);
 check('a long random string is very strong', P.estimate('7#kQm!zP2vX@rL9wTn$4').bits >= 80);
 check('empty is empty', P.estimate('').verdict === 'empty');
 
+// Inputs the old character-count estimate rated "strong" or better. With
+// image mode and the Mac app, the 40-bit floor is the only defence.
+for (const weak of ['password password', 'iloveyou123!', 'qwertyuiop123', 'P@ssw0rd2024',
+                    'Summer2024!', 'correct horse battery staple', 'abcdefgh12345678',
+                    'monkey123monkey123', 'aaaaaaaaaaaaaaaaaaaaaaaa']) {
+  check(`"${weak}" stays under the 40-bit floor (${P.estimate(weak).bits})`, P.estimate(weak).bits < 40);
+}
+check('text that only LOOKS generated is not trusted as generated',
+  P.estimate('bababa-bababa-bababa-bababa-bababa').verdict !== 'generated' &&
+  P.estimate('bababa-bababa-bababa-bababa-bababa').bits < 40);
+check('a genuinely random generated-looking string is not trusted either',
+  P.estimate('bafido-kemuri-lotasa-nivego-padire').verdict !== 'generated');
+// Random letters are not words: a password manager's lowercase output must
+// not be capped like a dictionary word and refused.
+check('16 random lowercase letters pass the floor',
+  P.estimate('xkqzvwptrmbnlhgf').bits >= 60);
+check('22 random lowercase letters are very strong',
+  P.estimate('qhzvmxkrptwbnlgfdsjcwq').bits >= 80);
+check('words run together are still priced as words',
+  P.estimate('correcthorsebatterystable').bits < 60 &&
+  P.estimate('thisisalongpassphrase').bits < 60);
+check('four uncommon words still pass the floor',
+  P.estimate('velvet quarry lantern obscure').bits >= 40);
+
 console.log('\n' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

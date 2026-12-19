@@ -110,6 +110,9 @@
       <span>Passphrase</span>
       <input type="password" id="pass" autocomplete="new-password" />
     </label>
+    <p class="facts" id="pass-strength">Nothing entered yet.</p>
+    <button type="button" class="small" id="generate">Generate a strong one</button>
+    <p class="facts" id="generated" hidden></p>
 
     <label class="field">
       <span>How hard to hide it</span>
@@ -155,6 +158,8 @@
   </footer>
 </main>
 
+<script src="passphrase.js"></script>
+<script src="crypto.js"></script>
 <script src="glint.js"></script>
 <script>
 (function () {
@@ -316,6 +321,21 @@
     };
   }
 
+  $('pass').addEventListener('input', function () {
+    var r = GLINTPassphrase.estimate(this.value);
+    $('pass-strength').textContent = r.verdict === 'empty'
+      ? r.advice : '~' + r.bits + ' bits · ' + r.verdict + ' — ' + r.advice;
+  });
+
+  $('generate').addEventListener('click', function () {
+    var g = GLINTPassphrase.generate(5);
+    $('pass').value = g.text;
+    $('pass').type = 'text';
+    $('generated').hidden = false;
+    $('generated').textContent = g.text + '  —  write this down now, it is stored nowhere';
+    $('pass').dispatchEvent(new Event('input'));
+  });
+
   $('hide').addEventListener('click', function () {
     if (!state.photo) return status($('hide-status'), 'Drop a photograph first.', 'bad');
     var text = $('secret').value;
@@ -323,8 +343,14 @@
       return status($('hide-status'), 'Type a message or drop a file to hide.', 'bad');
     }
     var passphrase = $('pass').value;
-    if (passphrase.length < 8) {
-      return status($('hide-status'), 'Use a passphrase of at least 8 characters.', 'bad');
+    // A concealed photo has one factor and no recovery path, so it gets the
+    // same 40-bit floor the container uses — and an offer of a strong one.
+    var strength = GLINTPassphrase.estimate(passphrase);
+    if (strength.bits < 40) {
+      return status($('hide-status'), 'That passphrase is too weak (about ' +
+        strength.bits + ' bits). A photo has no security key and no recovery ' +
+        'shares behind it, so this is the only thing protecting the payload. ' +
+        'Use the generate button.', 'bad');
     }
 
     var payload = state.payloadFile

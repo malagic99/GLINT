@@ -48,10 +48,37 @@
     return out;
   }
 
+  // The native Mac app's web view cannot reach security keys itself (macOS
+  // keeps that for apps with a browser entitlement), even though it reports
+  // the API as present. The app talks to the key over USB instead and
+  // returns exactly what WebAuthn's PRF would; see mac/SecurityKey.swift.
+  function nativeBridge() {
+    return global.GLINT_NATIVE_APP && global.webkit && global.webkit.messageHandlers &&
+      global.webkit.messageHandlers.fido || null;
+  }
+
+  function nativeCall(request) {
+    return nativeBridge().postMessage(request).then(function (reply) {
+      if (reply && reply.ok) return reply;
+      var error = new Error((reply && reply.message) || 'The security key did not respond.');
+      error.name = (reply && reply.name) || 'SecurityKeyError';
+      throw error;
+    });
+  }
+
   function isAvailable() {
+    if (global.GLINT_NATIVE_APP) return !!nativeBridge();
     return !!(global.PublicKeyCredential && global.navigator.credentials &&
       global.isSecureContext);
   }
+
+  // Why user verification is pinned rather than 'preferred': CTAP2's
+  // hmac-secret returns a DIFFERENT secret depending on whether the PIN was
+  // checked. Under 'preferred' that depends on whether the key happens to have
+  // a PIN at the time — so setting one later (some sites insist) silently
+  // changed the secret and locked the key out of every earlier file. New files
+  // use 'required' and record it in their header.
+  var USER_VERIFICATION = 'required';
 
   /**
    * Enrol a token. Must be called from a user gesture (a click).
@@ -63,6 +90,16 @@
     if (!isAvailable()) {
       return Promise.reject(new Error(
         'Security keys need a browser with WebAuthn over HTTPS (or localhost).'));
+    }
+
+    if (nativeBridge()) {
+      return nativeCall({ op: 'register' }).then(function (reply) {
+        return {
+          credentialId: fromBase64Url(reply.credentialId),
+          credentialIdText: reply.credentialId,
+          prfEnabled: !!reply.prfEnabled
+        };
+      });
     }
 
     var request = {
@@ -85,7 +122,7 @@
         // would tie the data to one device.
         authenticatorAttachment: options.attachment || 'cross-platform',
         residentKey: 'preferred',
-        userVerification: 'preferred'
+        userVerification: USER_VERIFICATION
       },
       timeout: CREDENTIAL_TIMEOUT,
       attestation: 'none',
@@ -107,7 +144,9 @@
 
   /**
    * Ask the token for 32 bytes derived from `salt`. Must be called from a
-   * user gesture. The same credential and salt always return the same bytes.
+   * user gesture. The same credential, salt AND user-verification state always
+   * return the same bytes. options.userVerification overrides the default
+   * 'required' — only for files sealed before it was pinned.
    */
   function evaluate(credentialId, salt, options) {
     options = options || {};
@@ -118,10 +157,19 @@
       return Promise.reject(new Error('PRF salt must be at least 32 bytes.'));
     }
 
+    if (nativeBridge()) {
+      return nativeCall({
+        op: 'evaluate',
+        credentialId: toBase64Url(credentialId || new Uint8Array(0)),
+        salt: toBase64Url(salt),
+        userVerification: options.userVerification || USER_VERIFICATION
+      }).then(function (reply) { return fromBase64Url(reply.secret); });
+    }
+
     var request = {
       challenge: randomBytes(32),
       timeout: CREDENTIAL_TIMEOUT,
-      userVerification: 'preferred',
+      userVerification: options.userVerification || USER_VERIFICATION,
       extensions: { prf: { eval: { first: salt } } }
     };
     // With no credential id we rely on a discoverable credential, which keeps

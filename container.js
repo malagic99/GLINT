@@ -31,6 +31,10 @@
 
   var FLAG_CASCADE = 1;
   var FLAG_TOKEN = 2;
+  // The security key was used with its PIN always required. Files without it
+  // were sealed under 'preferred', where the key's secret depended on whether
+  // a PIN happened to be set — see webauthn.js.
+  var FLAG_TOKEN_UV = 4;
 
   // Cost profiles. Memory is 128 * N * r bytes, so r=8 gives:
   //   fast 16 MB, strong 128 MB, paranoid 1 GB.
@@ -75,13 +79,75 @@
   // derivation, so neither alone produces the key — the token is not a gate
   // that could simply be bypassed.
   function deriveSlotKey(passphrase, tokenSecret, salt, profile) {
+    return stretch(passphrase, salt, profile).then(function (stretched) {
+      return finishSlotKey(stretched, tokenSecret, salt);
+    });
+  }
+
+  // Split in two so an unlock can try a second token response without paying
+  // for scrypt again.
+  function stretch(passphrase, salt, profile) {
     var params = PROFILES[profile];
     var encoded = new TextEncoder().encode(passphrase || '');
-    return C.scrypt(encoded, salt, 1 << params.logN, params.r, params.p, KEY_BYTES)
-      .then(function (stretched) {
-        var material = tokenSecret ? concat([stretched, tokenSecret]) : stretched;
-        return hkdf(material, salt, 'glintbox/slot', KEY_BYTES);
-      });
+    return C.scrypt(encoded, salt, 1 << params.logN, params.r, params.p, KEY_BYTES);
+  }
+
+  function finishSlotKey(stretched, tokenSecret, salt) {
+    var material = tokenSecret ? concat([stretched, tokenSecret]) : stretched;
+    return hkdf(material, salt, 'glintbox/slot', KEY_BYTES);
+  }
+
+  // Try one candidate slot key. A wrong key is an expected outcome, not an
+  // error, so it returns null; anything else (a cancelled security key, say)
+  // propagates with its own message.
+  async function tryUnwrap(header, slot, raw) {
+    var key = await importAes(raw);
+    try {
+      return new Uint8Array(await subtle.decrypt(
+        { name: 'AES-GCM', iv: slot.nonce, additionalData: header.core }, key, slot.wrapped));
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // Unwrap the data key from the passphrase slot. If the caller supplies a
+  // fallback token response (options.tokenSecretFallback — for files sealed
+  // before user verification was pinned) and the first does not fit, the
+  // fallback is tried once, reusing the stretched passphrase.
+  async function unwrapPassphraseSlot(header, slot, options) {
+    var stretched = await stretch(options.passphrase, slot.salt, header.profile);
+    var providers = [options.tokenSecret];
+    if (options.tokenSecret && options.tokenSecretFallback) {
+      providers.push(options.tokenSecretFallback);
+    }
+    for (var i = 0; i < providers.length; i++) {
+      var secret = await resolveToken(providers[i], slot.salt);
+      var dataKey = await tryUnwrap(header, slot, await finishSlotKey(stretched, secret, slot.salt));
+      if (dataKey) return dataKey;
+    }
+    return null;
+  }
+
+  async function unwrapDataKey(header, options) {
+    var slot, dataKey;
+    if (options.recoveryKey) {
+      slot = header.slots.filter(function (s) { return s.type === SLOT_RECOVERY; })[0];
+      if (!slot) throw new Error('This file has no recovery slot.');
+      dataKey = await tryUnwrap(header, slot,
+        await hkdf(options.recoveryKey, slot.salt, 'glintbox/recovery', KEY_BYTES));
+      if (!dataKey) throw new Error('That recovery key does not open this file.');
+    } else {
+      slot = header.slots.filter(function (s) { return s.type === SLOT_PASSPHRASE; })[0];
+      if (!slot) throw new Error('This file has no passphrase slot.');
+      dataKey = await unwrapPassphraseSlot(header, slot, options);
+      if (!dataKey) throw new Error('Wrong passphrase or security key.');
+    }
+    return dataKey;
+  }
+
+  function tokenFlags(options) {
+    if (!options.tokenSecret) return 0;
+    return FLAG_TOKEN | (options.tokenUv ? FLAG_TOKEN_UV : 0);
   }
 
   function importAes(raw) {
@@ -280,7 +346,7 @@
     var dataKey = randomBytes(KEY_BYTES);
     var recoveryKey = randomBytes(KEY_BYTES);
     var prefix = randomBytes(7);
-    var flags = (cascade ? FLAG_CASCADE : 0) | (options.tokenSecret ? FLAG_TOKEN : 0);
+    var flags = (cascade ? FLAG_CASCADE : 0) | tokenFlags(options);
 
     // Salts and nonces are drawn first so the core exists before anything is
     // wrapped: the core is the AAD that binds all of it together.
@@ -346,7 +412,8 @@
   /* ------------------------------------------------------------- open */
 
   /**
-   * open(file, {passphrase, tokenSecret, recoveryKey, onProgress}) -> Uint8Array
+   * open(file, {passphrase, tokenSecret, tokenSecretFallback, recoveryKey, onProgress})
+   *   -> Uint8Array
    * Supply either the passphrase (plus token, if the file used one) or a
    * recovery key reassembled from Shamir shares.
    */
@@ -364,33 +431,8 @@
       return Promise.reject(new Error('This file needs its security key.'));
     }
 
-    var slot, material;
-    if (options.recoveryKey) {
-      slot = header.slots.filter(function (s) { return s.type === SLOT_RECOVERY; })[0];
-      if (!slot) return Promise.reject(new Error('This file has no recovery slot.'));
-      material = hkdf(options.recoveryKey, slot.salt, 'glintbox/recovery', KEY_BYTES);
-    } else {
-      slot = header.slots.filter(function (s) { return s.type === SLOT_PASSPHRASE; })[0];
-      if (!slot) return Promise.reject(new Error('This file has no passphrase slot.'));
-      material = resolveToken(options.tokenSecret, slot.salt).then(function (secret) {
-        return deriveSlotKey(options.passphrase, secret, slot.salt, header.profile);
-      });
-    }
-
-    return material
-      .then(function (raw) { return importAes(raw); })
-      .then(function (key) {
-        return subtle.decrypt(
-          { name: 'AES-GCM', iv: slot.nonce, additionalData: header.core }, key, slot.wrapped
-        );
-      })
-      .catch(function () {
-        throw new Error(options.recoveryKey
-          ? 'That recovery key does not open this file.'
-          : 'Wrong passphrase or security key.');
-      })
-      .then(function (buffer) {
-        var dataKey = new Uint8Array(buffer);
+    return unwrapDataKey(header, options)
+      .then(function (dataKey) {
         return payloadKeys(dataKey, cascade);
       })
       .then(function (keys) {
@@ -488,7 +530,23 @@
    * satisfies it directly, so the ciphertext goes to disk as it is produced.
    */
   async function sealStream(source, sink, options) {
-    options = options || {};
+    try {
+      return await sealStreamInner(source, sink, options || {});
+    } catch (e) {
+      await abortSink(sink);
+      throw e;
+    }
+  }
+
+  // A sink that is never closed may still hold partial output. Sinks that can
+  // discard it (FileSystemWritableFileStream.abort) are asked to.
+  async function abortSink(sink) {
+    if (sink && typeof sink.abort === 'function') {
+      try { await sink.abort(); } catch (ignored) { /* already gone */ }
+    }
+  }
+
+  async function sealStreamInner(source, sink, options) {
     var profile = options.profile || 'strong';
     if (!PROFILES[profile]) throw new Error('Unknown profile: ' + profile);
     if (!options.passphrase && !options.tokenSecret) {
@@ -500,7 +558,7 @@
     var dataKey = randomBytes(KEY_BYTES);
     var recoveryKey = randomBytes(KEY_BYTES);
     var prefix = randomBytes(7);
-    var flags = (cascade ? FLAG_CASCADE : 0) | (options.tokenSecret ? FLAG_TOKEN : 0);
+    var flags = (cascade ? FLAG_CASCADE : 0) | tokenFlags(options);
 
     var pending = [
       {
@@ -538,8 +596,16 @@
     var chunkSize = 1 << params.chunkLog;
     var chunkCount = Math.max(1, Math.ceil(source.length / chunkSize));
     var index = 0;
+    var consumed = 0;
+    var changed = 'The file changed size while it was being encrypted, so the result ' +
+      'would not open. Nothing was saved — try again once it is no longer changing.';
 
     for await (var piece of exactChunks(source.stream, chunkSize)) {
+      // The declared length is authenticated in the header, and the reader
+      // insists on it. Sealing anything else would produce a file that can
+      // never be opened, so stop before the first wrong chunk is written.
+      consumed += piece.length;
+      if (consumed > source.length) throw new Error(changed);
       var isFinal = index === chunkCount - 1;
       var sealed = await sealChunk(keys, prefix, index, isFinal, piece, cascade, core);
       await sink.write(sealed);
@@ -558,9 +624,7 @@
       index = 1;
     }
 
-    if (index !== chunkCount) {
-      throw new Error('The file changed size while it was being encrypted.');
-    }
+    if (index !== chunkCount || consumed !== source.length) throw new Error(changed);
 
     await sink.close();
     return { recoveryKey: recoveryKey, profile: profile, bytesWritten: written };
@@ -571,7 +635,15 @@
    * `file` is a Blob or File; only one chunk is held at a time.
    */
   async function openStream(file, sink, options) {
-    options = options || {};
+    try {
+      return await openStreamInner(file, sink, options || {});
+    } catch (e) {
+      await abortSink(sink);   // never leave half a decrypted file behind
+      throw e;
+    }
+  }
+
+  async function openStreamInner(file, sink, options) {
 
     // The header is small but variable; 8 KB covers any slot layout.
     var front = new Uint8Array(await file.slice(0, Math.min(8192, file.size)).arrayBuffer());
@@ -582,29 +654,7 @@
       throw new Error('This file needs its security key.');
     }
 
-    var slot, material;
-    if (options.recoveryKey) {
-      slot = header.slots.filter(function (s) { return s.type === SLOT_RECOVERY; })[0];
-      if (!slot) throw new Error('This file has no recovery slot.');
-      material = hkdf(options.recoveryKey, slot.salt, 'glintbox/recovery', KEY_BYTES);
-    } else {
-      slot = header.slots.filter(function (s) { return s.type === SLOT_PASSPHRASE; })[0];
-      if (!slot) throw new Error('This file has no passphrase slot.');
-      material = resolveToken(options.tokenSecret, slot.salt).then(function (secret) {
-        return deriveSlotKey(options.passphrase, secret, slot.salt, header.profile);
-      });
-    }
-
-    var dataKey;
-    try {
-      var key = await importAes(await material);
-      dataKey = new Uint8Array(await subtle.decrypt(
-        { name: 'AES-GCM', iv: slot.nonce, additionalData: header.core }, key, slot.wrapped));
-    } catch (e) {
-      throw new Error(options.recoveryKey
-        ? 'That recovery key does not open this file.'
-        : 'Wrong passphrase or security key.');
-    }
+    var dataKey = await unwrapDataKey(header, options);
 
     var keys = await payloadKeys(dataKey, cascade);
     var chunkSize = 1 << header.chunkLog;
@@ -645,6 +695,7 @@
       profile: header.profile,
       cascade: !!(header.flags & FLAG_CASCADE),
       needsToken: !!(header.flags & FLAG_TOKEN),
+      tokenUv: !!(header.flags & FLAG_TOKEN_UV),
       credentialId: passphraseSlot ? passphraseSlot.credentialId : new Uint8Array(0),
       slotSalt: passphraseSlot ? passphraseSlot.salt : null,
       payloadLength: header.payloadLength,
