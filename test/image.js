@@ -83,5 +83,18 @@ const check=(n,c)=>{ if(c){pass++; console.log('  PASS  '+n);} else {fail++; con
     { width: fresh.width, height: fresh.height, data: fresh.rgba }, secret);
   check('a new image round-trips under scrypt', dec.decode(freshOut.bytes) === 'fresh scrypt image');
 
+  // Unicode normalisation: both forms of the same passphrase open new images,
+  // and images made before normalisation still open with either.
+  const fx = JSON.parse(require('fs').readFileSync(__dirname + '/legacy-nfd.json', 'utf8'));
+  const nfd = fx.passphraseNFD, nfcForm = nfd.normalize('NFC');
+  const uni = await GLINT.encode(enc.encode('unicode image'), nfd, {});
+  const uniOut = await GLINT.decode({ width: uni.width, height: uni.height, data: uni.rgba }, nfcForm);
+  check('new image sealed with NFD opens with NFC', dec.decode(uniOut.bytes) === 'unicode image');
+  const oldPixels = new Uint8ClampedArray(require('fs').readFileSync(__dirname + '/legacy-nfd-image.bin'));
+  for (const [label, form] of [['NFD', nfd], ['NFC', nfcForm]]) {
+    const out = await GLINT.decode({ width: fx.image.w, height: fx.image.h, data: oldPixels }, form);
+    check('pre-normalisation image opens with ' + label, dec.decode(out.bytes) === fx.image.msg);
+  }
+
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
 })();

@@ -1,0 +1,10 @@
+{
+ "passphraseNFD": "lozinka-čćž-šđ-sedam-riječi",
+ "payload": "sealed before normalisation",
+ "image": {
+  "w": 240,
+  "h": 240,
+  "msg": "image before normalisation"
+ },
+ "keySecretFill": 7
+}

@@ -31,6 +31,20 @@
   // against it than against the container's scrypt. New images therefore use
   // scrypt and set this flag; images written before it still read as PBKDF2.
   var FLAG_SCRYPT = 1;
+  // The passphrase was normalised to Unicode NFC first, so "č" typed as one
+  // character or as "c" + combining caron derives the same key. Images
+  // without the flag used the bytes as typed. (Same rule as container.js.)
+  var FLAG_NFC = 2;
+
+  function passphraseForms(passphrase, flags) {
+    var text = passphrase || '';
+    if (flags & FLAG_NFC) return [text.normalize('NFC')];
+    var forms = [];
+    [text, text.normalize('NFC'), text.normalize('NFD')].forEach(function (form) {
+      if (forms.indexOf(form) === -1) forms.push(form);
+    });
+    return forms;
+  }
   var SCRYPT_LOG_N = 17;   // 128 MB per guess
   var SCRYPT_R = 8;
   var SCRYPT_P = 1;
@@ -468,7 +482,7 @@
         var iv = randomBytes(12);
         // New images always use scrypt; the flag records it so old ones stay
         // readable.
-        return deriveKey(passphrase, salt, FLAG_SCRYPT).then(function (key) {
+        return deriveKey((passphrase || '').normalize('NFC'), salt, FLAG_SCRYPT).then(function (key) {
           return global.crypto.subtle
             .encrypt({ name: 'AES-GCM', iv: iv }, key, compressed)
             .then(function (buffer) {
@@ -477,7 +491,7 @@
         });
       })
       .then(function (sealed) {
-        var header = buildHeader(FLAG_SCRYPT, sealed.cipher.length, sealed.salt, sealed.iv);
+        var header = buildHeader(FLAG_SCRYPT | FLAG_NFC, sealed.cipher.length, sealed.salt, sealed.iv);
 
         // The header gets its OWN Reed-Solomon codeword rather than sharing
         // the first one with the ciphertext. The decoder must recover it
@@ -606,13 +620,21 @@
     // header look like a clean read.
     var totalCorrected = headerBlock.corrected + recovered.corrected;
 
-    return deriveKey(passphrase, header.salt, header.flags)
-      .then(function (key) {
-        return global.crypto.subtle.decrypt({ name: 'AES-GCM', iv: header.iv }, key, cipher);
-      })
-      .catch(function () {
-        throw new Error('Wrong passphrase, or the data has been tampered with.');
-      })
+    // One attempt per passphrase form; only images made before
+    // normalisation have more than one to try.
+    var forms = passphraseForms(passphrase, header.flags);
+    function attempt(i) {
+      return deriveKey(forms[i], header.salt, header.flags)
+        .then(function (key) {
+          return global.crypto.subtle.decrypt({ name: 'AES-GCM', iv: header.iv }, key, cipher);
+        })
+        .catch(function (error) {
+          if (error && /needs scrypt/.test(error.message)) throw error;
+          if (i + 1 < forms.length) return attempt(i + 1);
+          throw new Error('Wrong passphrase, or the data has been tampered with.');
+        });
+    }
+    return attempt(0)
       .then(function (buffer) {
         return inflate(new Uint8Array(buffer));
       })

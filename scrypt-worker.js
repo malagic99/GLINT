@@ -6,6 +6,12 @@
  */
 importScripts('crypto.js');
 
+// Says the worker loaded. crypto.js falls back to running scrypt itself only
+// if this never arrives: a worker that fails AFTER starting (out of memory,
+// say) is a real error, and retrying on the main thread would freeze the page
+// on the very derivation that just failed.
+self.postMessage({ ready: true });
+
 self.onmessage = function (event) {
   var m = event.data;
   GLINTCrypto.scrypt(m.password, m.salt, m.N, m.r, m.p, m.dkLen).then(

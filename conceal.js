@@ -179,14 +179,14 @@
       return status($('hide-status'), 'Type a message or drop a file to hide.', 'bad');
     }
     var passphrase = $('pass').value;
-    // A concealed photo has one factor and no recovery path, so it gets the
-    // same 40-bit floor the container uses — and an offer of a strong one.
+    // A concealed photo has one factor and no recovery path, so it needs a
+    // higher floor than a container — and gets an offer of a strong one.
     var strength = GLINTPassphrase.estimate(passphrase);
-    if (strength.bits < 40) {
-      return status($('hide-status'), 'That passphrase is too weak (about ' +
-        strength.bits + ' bits). A photo has no security key and no recovery ' +
-        'shares behind it, so this is the only thing protecting the payload. ' +
-        'Use the generate button.', 'bad');
+    if (strength.bits < GLINTPassphrase.MIN_BITS_PHOTO) {
+      return status($('hide-status'), 'A photo needs a stronger passphrase (about ' +
+        strength.bits + ' bits; at least ' + GLINTPassphrase.MIN_BITS_PHOTO + ' needed). ' +
+        'It has no security key or recovery shares behind it, so this is the only ' +
+        'thing protecting the payload. Use the generate button.', 'bad');
     }
 
     var payload = state.payloadFile

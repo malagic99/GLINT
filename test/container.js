@@ -93,6 +93,41 @@ const randomBuffer = (n) => {
     check(`chunk size ${v} rejected up front`, /chunk size/.test(message));
   }
 
+  // Unicode normalisation: "č" can be one character (NFC) or "c" + combining
+  // caron (NFD). Same on screen, different bytes; both must open the file.
+  console.log('Unicode passphrases');
+  const fx = JSON.parse(require('fs').readFileSync(__dirname + '/legacy-nfd.json', 'utf8'));
+  const nfd = fx.passphraseNFD, nfcForm = nfd.normalize('NFC');
+  check('fixture really is decomposed', nfd !== nfcForm);
+  const fresh = await B.seal(new TextEncoder().encode('fresh'), { passphrase: nfd, profile: 'fast' });
+  check('new files record normalisation', B.inspect(fresh.file).normalised);
+  check('new file sealed with NFD opens with NFC',
+    new TextDecoder().decode(await B.open(fresh.file, { passphrase: nfcForm })) === 'fresh');
+  const freshNfc = await B.seal(new TextEncoder().encode('fresh'), { passphrase: nfcForm, profile: 'fast' });
+  check('new file sealed with NFC opens with NFD',
+    new TextDecoder().decode(await B.open(freshNfc.file, { passphrase: nfd })) === 'fresh');
+  const unflagged = Uint8Array.from(fresh.file); unflagged[12] &= ~8;
+  let nfcBound = false;
+  try { await B.open(unflagged, { passphrase: nfcForm }); } catch (e) { nfcBound = true; }
+  check('normalisation flag cannot be edited out (AAD binding)', nfcBound);
+
+  const old = new Uint8Array(require('fs').readFileSync(__dirname + '/legacy-nfd.glintbox'));
+  check('a file sealed before normalisation is marked as such', !B.inspect(old).normalised);
+  for (const [label, form] of [['as typed (NFD)', nfd], ['the other form (NFC)', nfcForm]]) {
+    const out = await B.open(old, { passphrase: form });
+    check('pre-normalisation file opens with the passphrase ' + label,
+      new TextDecoder().decode(out) === fx.payload);
+  }
+  const oldKey = new Uint8Array(require('fs').readFileSync(__dirname + '/legacy-nfd-key.glintbox'));
+  let keyTouches = 0;
+  const touch = () => { keyTouches++; return Promise.resolve(new Uint8Array(32).fill(fx.keySecretFill)); };
+  const viaKey = await B.open(oldKey, { passphrase: nfcForm, tokenSecret: touch });
+  check('pre-normalisation key file opens with the other form, one key touch',
+    new TextDecoder().decode(viaKey) === fx.payload && keyTouches === 1);
+  let stillRefused = false;
+  try { await B.open(old, { passphrase: nfcForm + 'x' }); } catch (e) { stillRefused = /Wrong passphrase/.test(e.message); }
+  check('a wrong passphrase is still refused on old files', stillRefused);
+
   // Security key: user verification is recorded, and old files get a fallback
   console.log('Security key handling');
   const tokenA = new Uint8Array(32).fill(7), tokenB = new Uint8Array(32).fill(9);
