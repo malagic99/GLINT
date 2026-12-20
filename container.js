@@ -35,6 +35,25 @@
   // were sealed under 'preferred', where the key's secret depended on whether
   // a PIN happened to be set — see webauthn.js.
   var FLAG_TOKEN_UV = 4;
+  // The passphrase was normalised to Unicode NFC before key derivation.
+  // "č" can arrive as one character or as "c" plus a combining caron,
+  // depending on keyboard and OS: identical on screen, different bytes, and
+  // without this a file sealed on one device refused the right passphrase on
+  // another. Files without the flag were sealed with the bytes as typed.
+  var FLAG_NFC = 8;
+
+  function nfc(text) { return (text || '').normalize('NFC'); }
+
+  // Forms to try for a file sealed before normalisation: as typed first (most
+  // likely right), then the two canonical forms. Duplicates are dropped, so
+  // plain ASCII costs nothing extra.
+  function legacyPassphraseForms(text) {
+    var forms = [];
+    [text || '', nfc(text), (text || '').normalize('NFD')].forEach(function (form) {
+      if (forms.indexOf(form) === -1) forms.push(form);
+    });
+    return forms;
+  }
 
   // Cost profiles. Memory is 128 * N * r bytes, so r=8 gives:
   //   fast 16 MB, strong 128 MB, paranoid 1 GB.
@@ -114,16 +133,27 @@
   // fallback token response (options.tokenSecretFallback — for files sealed
   // before user verification was pinned) and the first does not fit, the
   // fallback is tried once, reusing the stretched passphrase.
+  //
+  // Files sealed before normalisation may also need the passphrase in another
+  // Unicode form. Every combination is tried, cheapest first: each key
+  // response is asked for once (a touch each) and each passphrase form is
+  // stretched once (a scrypt each), however many pairings that takes.
   async function unwrapPassphraseSlot(header, slot, options) {
-    var stretched = await stretch(options.passphrase, slot.salt, header.profile);
+    var forms = (header.flags & FLAG_NFC)
+      ? [nfc(options.passphrase)]
+      : legacyPassphraseForms(options.passphrase);
     var providers = [options.tokenSecret];
     if (options.tokenSecret && options.tokenSecretFallback) {
       providers.push(options.tokenSecretFallback);
     }
+    var stretched = [];
     for (var i = 0; i < providers.length; i++) {
       var secret = await resolveToken(providers[i], slot.salt);
-      var dataKey = await tryUnwrap(header, slot, await finishSlotKey(stretched, secret, slot.salt));
-      if (dataKey) return dataKey;
+      for (var f = 0; f < forms.length; f++) {
+        if (!stretched[f]) stretched[f] = await stretch(forms[f], slot.salt, header.profile);
+        var dataKey = await tryUnwrap(header, slot, await finishSlotKey(stretched[f], secret, slot.salt));
+        if (dataKey) return dataKey;
+      }
     }
     return null;
   }
@@ -344,7 +374,7 @@
     var dataKey = randomBytes(KEY_BYTES);
     var recoveryKey = randomBytes(KEY_BYTES);
     var prefix = randomBytes(7);
-    var flags = (cascade ? FLAG_CASCADE : 0) | tokenFlags(options);
+    var flags = (cascade ? FLAG_CASCADE : 0) | tokenFlags(options) | FLAG_NFC;
 
     // Salts and nonces are drawn first so the core exists before anything is
     // wrapped: the core is the AAD that binds all of it together.
@@ -375,7 +405,7 @@
     return Promise.all([
       wrap(pending[0], function (salt) {
         return resolveToken(options.tokenSecret, salt).then(function (secret) {
-          return deriveSlotKey(options.passphrase, secret, salt, profile);
+          return deriveSlotKey(nfc(options.passphrase), secret, salt, profile);
         });
       }),
       wrap(pending[1], function (salt) {
@@ -556,7 +586,7 @@
     var dataKey = randomBytes(KEY_BYTES);
     var recoveryKey = randomBytes(KEY_BYTES);
     var prefix = randomBytes(7);
-    var flags = (cascade ? FLAG_CASCADE : 0) | tokenFlags(options);
+    var flags = (cascade ? FLAG_CASCADE : 0) | tokenFlags(options) | FLAG_NFC;
 
     var pending = [
       {
@@ -581,7 +611,7 @@
     var slots = await Promise.all([
       wrap(pending[0], resolveToken(options.tokenSecret, pending[0].salt)
         .then(function (secret) {
-          return deriveSlotKey(options.passphrase, secret, pending[0].salt, profile);
+          return deriveSlotKey(nfc(options.passphrase), secret, pending[0].salt, profile);
         })),
       wrap(pending[1], hkdf(recoveryKey, pending[1].salt, 'glintbox/recovery', KEY_BYTES))
     ]);
@@ -721,6 +751,7 @@
       cascade: !!(header.flags & FLAG_CASCADE),
       needsToken: !!(header.flags & FLAG_TOKEN),
       tokenUv: !!(header.flags & FLAG_TOKEN_UV),
+      normalised: !!(header.flags & FLAG_NFC),
       credentialId: passphraseSlot ? passphraseSlot.credentialId : new Uint8Array(0),
       slotSalt: passphraseSlot ? passphraseSlot.salt : null,
       payloadLength: header.payloadLength,

@@ -131,12 +131,12 @@
       } catch (e) {
         return reject({ workerUnavailable: true });
       }
-      var answered = false;
+      var megabytes = Math.round(128 * N * r / 1048576);
+      var ready = false;
       worker.onmessage = function (event) {
-        answered = true;
+        if (event.data && event.data.ready) { ready = true; return; }
         worker.terminate();
         if (event.data && event.data.key) return resolve(new Uint8Array(event.data.key));
-        var megabytes = Math.round(128 * N * r / 1048576);
         reject(new Error(event.data && /memory|allocation|Array buffer/i.test(event.data.error)
           ? 'Not enough free memory for this key derivation (it needs about ' +
             megabytes + ' MB). Close other apps or tabs, or use a machine with more memory.'
@@ -145,8 +145,12 @@
       worker.onerror = function (event) {
         if (event && event.preventDefault) event.preventDefault();
         worker.terminate();
-        // Failing before any answer means the worker never ran: fall back.
-        reject(answered ? new Error('Key derivation failed.') : { workerUnavailable: true });
+        // Before "ready" the worker never loaded, so running inline is the
+        // right fallback. After it, the derivation itself failed.
+        reject(ready
+          ? new Error('Key derivation stopped unexpectedly — most likely out of memory ' +
+              '(it needs about ' + megabytes + ' MB free).')
+          : { workerUnavailable: true });
       };
       worker.postMessage({
         password: Uint8Array.from(password), salt: Uint8Array.from(salt),

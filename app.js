@@ -224,7 +224,7 @@
       return status($('lock-status'), 'Choose a file or type a message first.', 'bad');
     }
     var strength = GLINTPassphrase.estimate(passphrase);
-    if (strength.bits < 40) {
+    if (strength.bits < GLINTPassphrase.MIN_BITS_CONTAINER) {
       return status($('lock-status'),
         'That passphrase is too weak (about ' + strength.bits + ' bits). ' +
         strength.advice, 'bad');
@@ -540,13 +540,13 @@
     var passphrase = $('img-pass').value;
     if (!text) return status($('img-status'), 'Type the message to hide first.', 'bad');
     // Image mode has no security key and no recovery shares, so the passphrase
-    // is the only factor. It gets the same floor as the container, not a
-    // length check.
+    // is the only factor, and it needs a higher floor than a container.
     var imgStrength = GLINTPassphrase.estimate(passphrase);
-    if (imgStrength.bits < 40) {
-      return status($('img-status'), 'That passphrase is too weak (about ' +
-        imgStrength.bits + ' bits), and an image has no second factor to fall ' +
-        'back on. ' + imgStrength.advice, 'bad');
+    if (imgStrength.bits < GLINTPassphrase.MIN_BITS_PHOTO) {
+      return status($('img-status'), 'A photo needs a stronger passphrase (about ' +
+        imgStrength.bits + ' bits; at least ' + GLINTPassphrase.MIN_BITS_PHOTO +
+        ' needed), because it has no security key or recovery shares to fall ' +
+        'back on. Generate one: that gives 90.', 'bad');
     }
 
     var options = { amplitude: Number($('img-amp').value) };
@@ -659,7 +659,17 @@
       var first = await opener.firstChunk();
       var name = envelopeName(first);
       first.fill(0);
-      state.pendingOpen = { opener: opener, name: name };
+      var pending = { opener: opener, name: name, saving: false,
+                      deadline: Date.now() + 2 * 60 * 1000 };
+      state.pendingOpen = pending;
+      // The unlocked keys wait only so long for "Save". Left alone, they are
+      // dropped, and the file has to be unlocked again.
+      pending.timer = setTimeout(function () {
+        if (state.pendingOpen !== pending || pending.saving) return;
+        clearPendingOpen();
+        status($('unlock-status'),
+          'Not saved within 2 minutes, so the unlocked file was forgotten. Unlock it again to save it.');
+      }, pending.deadline - Date.now());
       $('unlock').hidden = true;
       $('unlock-save').hidden = false;
       $('unlock-save').textContent = 'Save “' + name + '”';
@@ -678,6 +688,7 @@
   }
 
   function clearPendingOpen() {
+    if (state.pendingOpen) clearTimeout(state.pendingOpen.timer);
     state.pendingOpen = null;
     $('unlock-save').hidden = true;
     $('unlock').hidden = false;
@@ -685,9 +696,10 @@
 
   $('unlock-save').addEventListener('click', async function () {
     var pending = state.pendingOpen;
-    if (!pending) return;
+    if (!pending || pending.saving) return;
     var started = performance.now();
     try {
+      pending.saving = true;
       var handle = await window.showSaveFilePicker({ suggestedName: pending.name });
       var writable = await handle.createWritable();
       var sink = envelopeStrippingSink({
@@ -704,8 +716,16 @@
         'Saved ' + formatSize(result.bytesWritten) + ' as ' + pending.name + ' in ' +
         ((performance.now() - started) / 1000).toFixed(1) + ' s.', 'good');
     } catch (error) {
-      if (error && error.name === 'AbortError') status($('unlock-status'), 'Not saved.');
-      else { clearPendingOpen(); status($('unlock-status'), error.message, 'bad'); }
+      pending.saving = false;
+      if (error && error.name === 'AbortError' && Date.now() < pending.deadline) {
+        status($('unlock-status'), 'Not saved.');   // dialog cancelled: Save still works
+      } else if (error && error.name === 'AbortError') {
+        clearPendingOpen();   // cancelled after the 2 minutes ran out
+        status($('unlock-status'), 'Not saved, and the unlocked file was forgotten. Unlock it again to save it.');
+      } else {
+        clearPendingOpen();
+        status($('unlock-status'), error.message, 'bad');
+      }
     } finally {
       $('unlock-save').disabled = false;
     }

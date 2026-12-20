@@ -233,6 +233,11 @@
   global.GLINTPassphrase = {
     generate: generate,
     estimate: estimate,
-    SYLLABLE_COUNT: CONSONANTS.length * VOWELS.length
+    SYLLABLE_COUNT: CONSONANTS.length * VOWELS.length,
+    // Minimum estimated strength. A container also has a security key and
+    // recovery shares behind it; a photo has only its passphrase, so it needs
+    // more. (The generator gives 90.)
+    MIN_BITS_CONTAINER: 40,
+    MIN_BITS_PHOTO: 60
   };
 })(typeof window !== 'undefined' ? window : globalThis);

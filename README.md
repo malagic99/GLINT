@@ -26,12 +26,21 @@ leak.
   reordering and chunk removal all fail authentication.
 - **Strong passphrases by default.** A built-in generator produces 90-bit
   passphrases with provable entropy, and anything under 40 bits is refused
-  outright.
+  outright (60 in image mode, which has no second factor). Passphrases are
+  normalised to Unicode NFC first, so "č" typed as one character or as "c"
+  plus an accent mark opens the same file on any device; files sealed before
+  that still open with either form.
 - **Checkable recovery shares.** Each share carries a checksum and a tag
   identifying its file, so a typo is caught immediately rather than at the
   moment you need it.
-- **Post-quantum by construction.** Every key is symmetric. The token's PRF is
-  HMAC-SHA256, not ECDSA, so nothing in the key path is quantum-vulnerable.
+- **Post-quantum at rest.** Everything stored in a file is symmetric: scrypt,
+  HKDF, AES-256-GCM, ChaCha20, and the security key's PRF (HMAC-SHA256, not
+  ECDSA). Nothing a quantum computer breaks protects a file on disk. One
+  exception in transit: the key's secret travels between key and computer
+  encrypted under an ECDH (P-256) exchange, on USB and NFC alike — the FIDO2
+  standard requires it. Someone recording that traffic today and holding a
+  quantum computer later could recover the key's contribution, though still
+  not the passphrase's.
 - **No dependencies.** Every primitive is here or in WebCrypto.
 
 ## Using it
@@ -239,8 +248,8 @@ Image mode is exercised in the browser too: a code is made, round-tripped
 through canvas JPEG encoding at quality 90/70/50/30, and decoded back — plus
 the same for a payload hidden in a carrier photo at quality 80.
 
-Current status: **2221 checks passing** — 10 official RFC vectors, 2111
-Shamir checks, 33 container tests, 11 image tests, 9 share tests, 28
+Current status: **2234 checks passing** — 10 official RFC vectors, 2111
+Shamir checks, 43 container tests, 14 image tests, 9 share tests, 28
 passphrase tests, 18 streaming tests, 1 offline-cache check. The PRF path is verified
 against a Chrome virtual authenticator with `hasPrf` and confirmed on real
 hardware (YubiKey 5), covering enrolment, determinism, salt separation,
@@ -324,8 +333,9 @@ Capacity scales with the picture: about 2.2 KB in a 1024×768 image, about
 ### The passphrase is the only factor here
 
 Image mode has no security key slot and no recovery shares. That makes the
-passphrase the whole of the defence, so it now carries the same 40-bit floor
-as the container and both pages offer the generator.
+passphrase the whole of the defence, so it carries a higher floor than the
+container — 60 bits, against the container's 40 — and both pages offer the
+generator, which gives 90.
 
 It also now derives with **scrypt** rather than PBKDF2. PBKDF2 is not
 memory-hard, so a GPU farm is on the order of a hundred times more effective
@@ -440,6 +450,10 @@ Stated plainly, because the layers above can create false confidence:
   a file's secret: the credential ID and salt are in the file's header. It
   still needs your touch and your PIN, so it is phishing, not silent theft:
   only touch your key when you started the action in GLINT.
+- **A security key's secret is classical in transit.** Files at rest are
+  post-quantum, but the key's secret crosses USB or NFC under an ECDH
+  exchange (see Properties). A recording of that traffic plus a future
+  quantum computer would expose the key's half of a file's key.
 - **The size of the file is visible.** The payload length is stored in the
   header, unencrypted (it is authenticated, so it cannot be altered). A
   sealed file reveals roughly how big its contents are.
